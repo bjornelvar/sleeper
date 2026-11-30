@@ -89,7 +89,7 @@ input:focus{ outline:none; box-shadow:4px 4px 0 var(--dim); }
 .standings .rank{ width:3.4rem; }
 .standings td.rank{ font:400 .7rem/1.9 var(--pixel); color:var(--dim); }
 .standings tr.t:nth-child(-n+3 of .t) td.rank{ color:var(--yellow); }
-.standings .num{ text-align:right; }
+.standings .num{ text-align:right; white-space:nowrap; }
 .standings .rec{ width:3.6rem; }
 .standings .pts{ width:5.6rem; }
 .standings td.num{ font-size:1.5rem; line-height:1; padding-top:11px; }
