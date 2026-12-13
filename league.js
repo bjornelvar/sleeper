@@ -24,6 +24,22 @@ async function fetchJSON(url) {
   return res.json();
 }
 
+// Sleeper's own app reads live scores, stats and projections from this endpoint. Unlike the REST
+// endpoints it isn't CDN-cached (REST matchups lag up to ~6 min, the schedule up to ~20 min).
+async function gql(query) {
+  const res = await fetch("https://sleeper.com/graphql", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ query })
+  });
+  if (!res.ok) throw new Error(`Request failed (${res.status})`);
+  const { data, errors } = await res.json();
+  if (errors?.length) throw new Error(errors[0]?.message ?? "Sleeper GraphQL error");
+  return data;
+}
+
+const round2 = (n) => Math.round(n * 100) / 100;
+
 async function load() {
   try {
     if (!leagueId) {
@@ -92,32 +108,38 @@ async function load() {
 
     // Add current week’s live + projected points and wins if still in regular season
     if (Number.isFinite(week) && week > 0 && seasonType === "regular" && week < playoffStart) {
-      const [matchups, projections, schedule] = await Promise.all([
-        fetchJSON(`${API_BASE}/league/${leagueId}/matchups/${week}`),
-        fetchJSON(`https://api.sleeper.com/projections/nfl/${state.season}/${week}?season_type=regular&position[]=QB&position[]=RB&position[]=WR&position[]=TE&position[]=K&position[]=DEF`),
-        fetchJSON(`https://api.sleeper.com/schedule/nfl/regular/${state.season}`)
-      ]);
-      // Score projected stats with the league's own scoring settings (handles custom scoring)
+      const matchups = await fetchJSON(`${API_BASE}/league/${leagueId}/matchups/${week}`);
+      // One call for game clocks + starters' live stats and projections ("0" = empty starter slot)
+      const ids = JSON.stringify([...new Set(matchups.flatMap(m => m.starters ?? []))].filter(id => id !== "0"));
+      const args = `sport: "nfl", season: "${state.season}", season_type: "regular", week: ${week}`;
+      const live = await gql(`query live {
+        scores(${args}) { game_id status metadata }
+        stat: stats_for_players_in_week(${args}, category: "stat", player_ids: ${ids}) { player_id stats }
+        proj: stats_for_players_in_week(${args}, category: "proj", player_ids: ${ids}) { player_id game_id stats }
+      }`);
+
+      // Score stats with the league's own scoring settings (handles custom scoring; matches Sleeper's official points)
       const scoring = league?.scoring_settings ?? {};
-      const gameStatus = new Map(schedule.map(g => [g.game_id, g.status]));
-      const projById = new Map(projections.map(p => [p.player_id, {
-        pts: Object.entries(p.stats ?? {}).reduce((sum, [k, v]) => sum + v * (scoring[k] ?? 0), 0),
-        status: gameStatus.get(p.game_id)
-      }]));
-      const leftShare = gameShareLeft(new Date());
+      const score = (stats) => Object.entries(stats ?? {}).reduce((sum, [k, v]) => sum + v * (scoring[k] ?? 0), 0);
+      const games = new Map((live?.scores ?? []).map(g => [g.game_id, g]));
+      const actualById = new Map((live?.stat ?? []).map(p => [p.player_id, score(p.stats)]));
+      const projById = new Map((live?.proj ?? []).map(p => [p.player_id, { pts: score(p.stats), game: games.get(p.game_id) }]));
 
       for (const m of matchups) {
         const e = rosterMap.get(m.roster_id);
         if (!e) continue;
-        e.week.live = Number(m.points ?? 0);
-        e.week.proj = (m.starters ?? []).reduce((sum, id) => {
-          const actual = Number(m.players_points?.[id] ?? 0);
+        let liveSum = 0, projSum = 0;
+        for (const id of m.starters ?? []) {
+          const actual = actualById.get(id) ?? Number(m.players_points?.[id] ?? 0);
           const p = projById.get(id);
-          if (!p || p.status === "complete") return sum + actual;
-          if (p.status === "pre_game") return sum + p.pts;
+          liveSum += actual;
+          if (!p?.game || p.game.status === "complete") projSum += actual;
+          else if (p.game.status === "pre_game") projSum += p.pts;
           // Mid-game: points so far + the projection for the part of the game still to play (as Sleeper does).
-          return sum + actual + p.pts * leftShare;
-        }, 0);
+          else projSum += actual + p.pts * gameShareLeft(p.game.metadata);
+        }
+        e.week.live = round2(liveSum);
+        e.week.proj = round2(projSum);
       }
 
       const grouped = new Map();
@@ -165,16 +187,15 @@ async function load() {
   }
 }
 
-// Share (0–1) of an in-progress game still to play.
-// ponytail: the schedule API has no kickoff time or clock, so assume the latest standard ET slot
-// (9:30, 1:00, 4:15, 8:15) that has passed and a ~190 min game. Wrong for 1pm games running past 4:15
-// and odd kickoffs; swap in a real game clock (e.g. ESPN scoreboard) if that matters.
-function gameShareLeft(now) {
-  const [h, m] = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", hour: "numeric", minute: "numeric", hourCycle: "h23" })
-    .format(now).split(":").map(Number);
-  const nowMin = h * 60 + m;
-  const kickoff = [570, 780, 975, 1215].filter(t => t <= nowMin).pop() ?? 1215 - 1440; // after midnight = last night's 8:15
-  return Math.min(1, Math.max(0, 1 - (nowMin - kickoff) / 190));
+// Share (0–1) of an in-progress game's 60 regulation minutes still to play, from Sleeper's game clock
+// (quarter_num + "MM:SS" left in it). Halftime = 0.5; overtime counts as nothing left.
+function gameShareLeft(meta) {
+  if (meta?.quarter === "HALF") return 0.5;
+  const q = Number(meta?.quarter_num);
+  if (!(q >= 1)) return 1; // flagged in-game but the clock hasn't started
+  const [min, sec] = String(meta?.time_remaining ?? "").split(":").map(Number);
+  const left = (4 - q) * 15 + (min || 0) + (sec || 0) / 60;
+  return Math.min(1, Math.max(0, left / 60));
 }
 
 // Arcade-style ranks: 1ST, 2ND, 3RD, 4TH, 11TH...
